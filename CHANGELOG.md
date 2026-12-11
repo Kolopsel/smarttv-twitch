@@ -3,6 +3,18 @@
 All notable changes to this project. Versions `1.0`–`3.7` predate this file and
 live in the git tags.
 
+## [4.1.4] — 2026-12 · Direct-first ad sessions
+
+### Changed
+- **TizenBrew relay tries a fresh direct session first.** During a mid-roll a
+  new anonymous direct session was ad-free in testing, while the public
+  optimized proxies intermittently answered 403 or stitched ads themselves.
+  Proxies are now fallbacks for both the first Usher request and replacements.
+- **The relay keeps replacing while a break lasts.** Instead of giving up after
+  the first replacement per break, it mints another fresh session whenever a
+  playlist still carries `stitched-ad`, at most every `retryIntervalMs`
+  (default 4 s).
+
 ## [4.0.0] — 2026 · The Revival
 
 The app had been non-functional since Twitch shut down the Kraken API in
