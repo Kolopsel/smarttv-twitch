@@ -61,7 +61,9 @@ var DEFAULT_AD_CONFIG = {
   ],
   maxAttempts: 3,
   cooldownResponses: 15,
-  requestTimeoutMs: 12000
+  requestTimeoutMs: 12000,
+  // While a break lasts, mint another fresh session at most this often.
+  retryIntervalMs: 4000
 };
 var adConfig = cloneAdConfig(DEFAULT_AD_CONFIG);
 var adSessions = {};
@@ -86,6 +88,8 @@ function cloneAdConfig(source) {
   out.maxAttempts = Math.max(1, Number(out.maxAttempts) || DEFAULT_AD_CONFIG.maxAttempts);
   out.cooldownResponses = Math.max(0, Number(out.cooldownResponses) || 0);
   out.requestTimeoutMs = Math.max(1000, Number(out.requestTimeoutMs) || DEFAULT_AD_CONFIG.requestTimeoutMs);
+  out.retryIntervalMs = Math.max(0, Number(out.retryIntervalMs));
+  if (isNaN(out.retryIntervalMs)) { out.retryIntervalMs = DEFAULT_AD_CONFIG.retryIntervalMs; }
   return out;
 }
 
@@ -652,6 +656,7 @@ function registerSession(channel, usherUrl, assignedMap, route) {
     consecutiveAdCooldown: 0,
     replacementInFlight: false,
     replacementWaiters: [],
+    lastReplacementAt: 0,
     lastUsed: Date.now()
   };
   adSessions[String(session.id)] = session;
@@ -686,32 +691,20 @@ function findVariantOwner(url) {
 }
 
 function candidateRoutes(currentRoute, assignedRoute) {
+  // Direct first: during a mid-roll a fresh anonymous direct session is
+  // normally ad-free, while the public proxies intermittently answer 403 or
+  // stitch ads themselves. Proxies follow, rotating past the one in use.
   var proxies = configuredProxyRoutes();
-  var out = [];
+  var out = [directRoute()];
   var i;
-  var currentIndex = -1;
-  var assignedIndex = -1;
-  function push(route) {
-    var j;
-    if (!route) { return; }
-    for (j = 0; j < out.length; j++) {
-      if (sameRoute(out[j], route)) { return; }
+  var startIndex = 0;
+  for (i = 0; i < proxies.length; i++) {
+    if (sameRoute(proxies[i], currentRoute) || sameRoute(proxies[i], assignedRoute)) {
+      startIndex = i + 1;
     }
-    out.push(route);
   }
   for (i = 0; i < proxies.length; i++) {
-    if (sameRoute(proxies[i], currentRoute)) { currentIndex = i; }
-    if (sameRoute(proxies[i], assignedRoute)) { assignedIndex = i; }
-  }
-  if (currentRoute && currentRoute.kind === 'proxy') {
-    push(directRoute());
-    for (i = currentIndex + 1; i < proxies.length; i++) { push(proxies[i]); }
-    for (i = 0; i < currentIndex; i++) { push(proxies[i]); }
-  } else {
-    var start = assignedIndex >= 0 ? assignedIndex + 1 : 0;
-    for (i = start; i < proxies.length; i++) { push(proxies[i]); }
-    for (i = 0; i < start && i < proxies.length; i++) { push(proxies[i]); }
-    push(directRoute());
+    out.push(proxies[(startIndex + i) % proxies.length]);
   }
   return out.slice(0, adConfig.maxAttempts);
 }
@@ -819,8 +812,15 @@ function routeForFirstPlaylist(route, url) {
 
 function initialRouteList() {
   var routes = configuredProxyRoutes();
-  routes.push(directRoute());
+  routes.unshift(directRoute());
   return routes;
+}
+
+function replacementDue(session) {
+  // The first ad response of a break always tries; later ones retry with a
+  // fresh session at most every retryIntervalMs instead of giving up.
+  if (session.consecutiveAdResponses <= 1) { return true; }
+  return Date.now() - (session.lastReplacementAt || 0) >= adConfig.retryIntervalMs;
 }
 
 function handleMasterRequest(req, res, target) {
@@ -871,6 +871,7 @@ function updateReplacementMap(session, quality, currentRoute, userAgent, callbac
     return;
   }
   session.replacementInFlight = true;
+  session.lastReplacementAt = Date.now();
   var routes = candidateRoutes(currentRoute, session.assignedRoute);
   var index = 0;
   var lastError = null;
@@ -965,10 +966,7 @@ function handleVariantRequest(req, res, target, found) {
       session.consecutiveAdResponses++;
       var adCount = session.consecutiveAdResponses;
       session.consecutiveAdCooldown = adConfig.cooldownResponses;
-      if (adCount > 1) {
-        if (isReplacement && fetchRoute.kind === 'direct') {
-          setReplacementMap(session, null, null);
-        }
+      if (adCount > 1 && !replacementDue(session)) {
         sendPlaylist(req, res, result.status, result.text, effectiveTarget);
         return;
       }
@@ -1003,7 +1001,7 @@ function handleVariantRequest(req, res, target, found) {
         return;
       }
       if (String(result.text || '').indexOf('#EXTM3U') === 0 && containsAd(result.text) &&
-          session.consecutiveAdResponses === 0) {
+          (session.consecutiveAdResponses === 0 || replacementDue(session))) {
         session.consecutiveAdResponses++;
         session.consecutiveAdCooldown = adConfig.cooldownResponses;
         updateReplacementMap(session, quality, directRoute(), req.headers['user-agent'],

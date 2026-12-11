@@ -123,9 +123,11 @@ test('proxy parsing, manifest quality mapping, and token anonymization helpers',
     { kind: 'proxy', id: 'proxy-0', proxy: api.parseProxyUrl('one.example.test:8080') },
     { kind: 'proxy', id: 'proxy-1', proxy: api.parseProxyUrl('two.example.test:8080') },
   ];
-  assert.deepEqual(api.candidateRoutes(proxies[0], proxies[0]).map((r) => r.id), ['direct', 'proxy-1']);
+  assert.deepEqual(api.candidateRoutes(proxies[0], proxies[0]).map((r) => r.id), ['direct', 'proxy-1', 'proxy-0']);
   assert.deepEqual(api.candidateRoutes({ kind: 'direct', id: 'direct' }, proxies[0]).map((r) => r.id),
-    ['proxy-1', 'proxy-0', 'direct']);
+    ['direct', 'proxy-1', 'proxy-0']);
+  assert.deepEqual(api.candidateRoutes({ kind: 'direct', id: 'direct' }, { kind: 'direct', id: 'direct' }).map((r) => r.id),
+    ['direct', 'proxy-0', 'proxy-1']);
 });
 
 test('relay replaces an ad playlist with a clean same-quality assigned stream', async () => {
@@ -163,6 +165,75 @@ test('relay replaces an ad playlist with a clean same-quality assigned stream', 
     assert.equal(tokenCalls().length, 1, 'replacement map is reused without another token request');
   } finally {
     restore();
+    await new Promise((resolve) => api.stop(resolve));
+  }
+});
+
+test('relay keeps minting fresh sessions while a break lasts', async () => {
+  const calls = [];
+  const original = https.request;
+  let tokenCount = 0;
+  // Every session's playlist carries an ad until the third replacement.
+  https.request = function (options, cb) {
+    const req = new EventEmitter();
+    let body = '';
+    req.write = function (chunk) { body += chunk; };
+    req.setTimeout = function () {};
+    req.destroy = function () {};
+    req.end = function () {
+      calls.push({ options, body });
+      const res = new EventEmitter();
+      const host = options.hostname;
+      const pathValue = String(options.path || '');
+      let text;
+      res.statusCode = 200;
+      res.headers = { 'content-type': 'application/vnd.apple.mpegurl' };
+      if (host === 'gql.twitch.tv') {
+        tokenCount++;
+        res.headers = { 'content-type': 'application/json' };
+        text = JSON.stringify({ data: { streamPlaybackAccessToken: {
+          value: '{"channel":"chan"}', signature: 'sig' + tokenCount,
+          authorization: { isForbidden: false, forbiddenReasonCode: '' } } } });
+      } else if (host === 'usher.ttvnw.net') {
+        const m = /sig=(sig\d+)/.exec(pathValue);
+        const tag = m ? m[1] : 'orig';
+        text = master('https://abc.playlist.ttvnw.net/v1/playlist/' + tag + '-720.m3u8',
+          'https://abc.playlist.ttvnw.net/v1/playlist/' + tag + '-480.m3u8');
+      } else if (/sig3-/.test(pathValue)) {
+        text = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:2.0,\nhttps://cdn.cloudfront.net/clean.ts\n';
+      } else {
+        text = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n' +
+          '#EXT-X-DATERANGE:ID="ad",START="2026-10-21T00:00:00Z",X-TV-TWITCH-WATERMARK="stitched-ad"\n' +
+          '#EXTINF:2.0,\nhttps://cdn.cloudfront.net/ad.ts\n';
+      }
+      cb(res);
+      res.emit('data', Buffer.from(text));
+      res.emit('end');
+    };
+    return req;
+  };
+  api.start({
+    httpPort: HTTP_PORT + 2,
+    relayPort: RELAY_PORT + 2,
+    adConfig: { enabled: true, proxies: [], maxAttempts: 1, requestTimeoutMs: 2000, cooldownResponses: 15, retryIntervalMs: 0 },
+  });
+  try {
+    const usher = 'https://usher.ttvnw.net/api/channel/hls/chan.m3u8?sig=oldsig&token=oldtoken&platform=web';
+    const masterResponse = await httpGet('http://127.0.0.1:' + (HTTP_PORT + 2) + '/proxy?url=' + encodeURIComponent(usher));
+    const localVariant = masterResponse.body.split('\n').find((line) => line.includes('orig-720.m3u8'));
+    assert.ok(localVariant, masterResponse.body);
+
+    const first = await httpGet(localVariant);
+    assert.match(first.body, /stitched-ad/i, 'first fresh session still had an ad');
+    const second = await httpGet(localVariant);
+    assert.match(second.body, /stitched-ad/i);
+    const third = await httpGet(localVariant);
+    assert.doesNotMatch(third.body, /stitched-ad/i);
+    assert.match(third.body, /clean\.ts/);
+    assert.equal(tokenCount, 3, 'one fresh direct session per ad response while the break lasts');
+    assert.ok(calls.every((c) => !c.options.agent || c.options.hostname), 'no proxy configured');
+  } finally {
+    https.request = original;
     await new Promise((resolve) => api.stop(resolve));
   }
 });
